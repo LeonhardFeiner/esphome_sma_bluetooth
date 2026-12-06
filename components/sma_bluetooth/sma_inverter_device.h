@@ -17,6 +17,9 @@
 #endif
 
 #include <string>
+#include <atomic>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 namespace esphome {
 namespace sma_bluetooth {
@@ -96,6 +99,7 @@ class DynamicBinarySensor : public binary_sensor::BinarySensor {
 
 class SmaInverterDevice {
  public:
+  SmaInverterDevice() : data_mutex_(xSemaphoreCreateMutex()) {}
   // Configuration (called from generated code or discovery)
   void set_mac_address(const std::string &mac);
   void set_password(const std::string &pw);
@@ -138,8 +142,6 @@ class SmaInverterDevice {
   const std::string &mac_string() const { return mac_string_; }
   const std::string &name_prefix() const { return name_prefix_; }
   uint32_t serial() const { return inv_data_.Serial; }
-  bool is_data_fresh() const { return data_fresh_; }
-  void clear_data_fresh() { data_fresh_ = false; }
   void set_dynamic_interval(bool v) { dynamic_interval_ = v; }
   bool dynamic_interval() const { return dynamic_interval_; }
   uint32_t update_interval_ms() const {
@@ -155,7 +157,7 @@ class SmaInverterDevice {
   uint32_t last_poll_ms() const { return last_poll_ms_; }
   void set_last_poll_ms(uint32_t v) { last_poll_ms_ = v; }
   uint32_t consecutive_errors() const { return consecutive_errors_; }
-  void increment_errors() { consecutive_errors_++; }
+  void increment_errors() { if (consecutive_errors_ < UINT32_MAX) consecutive_errors_++; }
   void reset_errors() { consecutive_errors_ = 0; }
   bool has_password() const { return password_set_; }
   const char *password() const { return password_; }
@@ -216,7 +218,8 @@ class SmaInverterDevice {
   void logoff(SmaBluetoothHub *hub);
   E_RC get_inverter_data(SmaBluetoothHub *hub, getInverterDataType type);
   E_RC get_inverter_data_cfl(SmaBluetoothHub *hub, uint32_t command, uint32_t first, uint32_t last);
-  E_RC get_packet(SmaBluetoothHub *hub, const uint8_t exp_addr[6], int wait4_command);
+  E_RC get_packet(SmaBluetoothHub *hub, const uint8_t exp_addr[6], int wait4_command,
+                  uint32_t timeout_ms = 10000);
   bool get_bt_signal_strength(SmaBluetoothHub *hub);
   bool sync_inverter_time(SmaBluetoothHub *hub);
   bool query_latest_events(SmaBluetoothHub *hub);
@@ -234,6 +237,8 @@ class SmaInverterDevice {
   bool validate_checksum();
   bool is_crc_valid(uint8_t lb, uint8_t hb) const;
   bool is_valid_sender(const uint8_t exp[6], const uint8_t is[6]) const;
+  void queue_sample_();
+  void publish_sample_(const InverterData &inv_data_, const DisplayData &disp_data_);
 
   // Sensor publish helpers
   void publish_sensor(sensor::Sensor *s, float v);
@@ -275,7 +280,11 @@ class SmaInverterDevice {
   char     inverter_version_[24]{};
 
   // Freshness / timing
-  volatile bool data_fresh_{false};
+  SemaphoreHandle_t data_mutex_;
+  InverterData sample_data_{};
+  DisplayData sample_display_{};
+  bool data_fresh_{false};
+  bool unavailable_pending_{false};
   uint32_t last_poll_ms_{0};
   uint32_t consecutive_errors_{0};
 
@@ -332,20 +341,16 @@ class SmaInverterDevice {
 #endif
 
   // Event & time sync state
-  uint16_t last_event_code_val_{0};
-  std::string last_event_str_{"None"};
-  bool is_fault_active_{false};
   uint8_t last_time_sync_day_{0};
   uint8_t event_query_counter_{0};
   bool dynamic_interval_{false};
 
   // Flag: auto-sensors created (to avoid duplicating)
-  bool auto_sensors_created_{false};
+  std::atomic<bool> auto_sensors_created_{false};
 
   // Deferred auto-sensor creation: BT task sets the prefix,
   // main loop creates & registers the sensors (thread safety).
   std::string pending_auto_sensor_prefix_;
-  volatile bool pending_auto_sensors_{false};
 
 #ifdef USE_DEVICES
   Device *ha_device_{nullptr};
